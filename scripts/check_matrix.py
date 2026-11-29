@@ -9,7 +9,7 @@ from time import perf_counter
 import numpy as np
 import RNA
 
-from oligomatrix import EnergyCalculator, energy_matrix
+from oligomatrix import EnergyCalculator, energy_matrices, energy_matrix
 
 
 MODELS = {
@@ -224,6 +224,40 @@ def check_api():
                      "turner2004", 37.0, f"{fn.__name__} defaults")
 
 
+def check_grouped(backend="cpu"):
+    rows = np.array([["AAAAAA", "CCCCCC"], ["AAAAAA", "CCCCCC"],
+                     ["AAAAAA", "AAAAAA"], ["GGGG", "TTTT"]])
+    cols = np.array([["TTTTTT", "GGGGGG"], ["GGGGGG", "TTTTTT"],
+                     ["TTTTTT", "TTTTTT"], ["CCCC", "AAAA"]])
+    md = model_details("mathews2004", 37)
+    expected = np.stack([reference(r, c, md, dtype=np.float32) for r, c in zip(rows, cols)])
+    settings = dict(backend=backend, model="mathews2004")
+    actual = energy_matrices(rows, cols, **settings)
+    assert actual.dtype == np.float32 and actual.flags.c_contiguous
+    np.testing.assert_array_equal(actual, expected)
+    calc = EnergyCalculator(**settings)
+    # First and last groups pass, the middle groups have swapped partners and a tie.
+    selected = calc.matrices(rows, cols.astype("S"), diagonal_min_only=True)
+    np.testing.assert_array_equal(selected, expected[[0, 3]])
+    np.testing.assert_array_equal(calc.matrices(rows[::-1], cols[::-1]), expected[::-1])
+    assert calc.matrices(rows[1:3], cols[1:3], diagonal_min_only=True).shape == (0, 2, 2)
+    np.testing.assert_array_equal(calc.matrices(rows[:, :1], cols[:, :1], diagonal_min_only=True),
+                                  expected[:, :1, :1])
+    np.testing.assert_array_equal(calc.matrices(rows, cols[:, :1]), expected[:, :, :1])
+    np.testing.assert_array_equal(calc.matrices(rows.tolist()),
+                                  np.stack([reference(r, r, md, dtype=np.float32) for r in rows]))
+    assert calc.matrices(rows[:0], cols[:0]).shape == (0, 2, 2)
+    assert calc.matrices(rows[:, :0], cols).shape == (4, 0, 2)
+    assert calc.matrices(rows[:, :0], cols[:, :0], diagonal_min_only=True).shape == (0, 0, 0)
+    for r, c, filtering in [(rows, cols[:2], False), (rows, cols[:, :1], True),
+                            (rows[:1], [["A", "N"]], True), (rows[0], cols[0], False)]:
+        try:
+            calc.matrices(r, c, diagonal_min_only=filtering)
+        except ValueError:
+            continue
+        raise AssertionError("Invalid batch input accepted")
+
+
 def check_concurrent(backend="cpu"):
     rows, columns = random_batches(73)[0]
     jobs = []
@@ -251,6 +285,7 @@ if __name__ == "__main__":
     if RNA.__version__ != "2.8.0":
         raise RuntimeError(f"Expected ViennaRNA 2.8.0, found {RNA.__version__}")
     check_api()
+    check_grouped()
     batches = random_batches(11)
     temperatures = [25.0, 37.0, 54.5]
     extended = args.extended or args.stress

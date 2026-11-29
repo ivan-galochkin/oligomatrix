@@ -28,6 +28,27 @@ print(matrix)
 
 The result is an independent two-dimensional `float32` array. Entry `matrix[i, j]` corresponds to `rows[i]` and `columns[j]` in the supplied order. For a single call, use `energy_matrix(rows, columns, **settings)`. For repeated calls at the same temperature and with the same model, reuse an `EnergyCalculator`. It caches energies for ordered pairs. On the default CPU backend, Rayon distributes new pairs across worker threads. Setting `threads=0` uses up to eight available logical CPUs.
 
+## Compute multiple matrices in one call
+
+`energy_matrices(rows, columns)` accepts two 2-D NumPy string arrays or rectangular lists. For input shapes `(groups, R)` and `(groups, C)`, it returns a contiguous `float32` array of shape `(groups, R, C)`. Each group of row strands is paired only with its matching group of column strands. Omit `columns` to use the same strands on both axes. `EnergyCalculator.matrices()` exposes the same operation and shares its pair cache with `.matrix()`.
+
+```python
+import numpy as np
+from oligomatrix import energy_matrices
+
+oligos = np.array([["AAAAAA", "CCCCCC"], ["AAAAAA", "CCCCCC"]])
+targets = np.array([["TTTTTT", "GGGGGG"], ["GGGGGG", "TTTTTT"]])
+all_matrices = energy_matrices(oligos, targets, model="mathews2004")
+selected = energy_matrices(oligos, targets, model="mathews2004", diagonal_min_only=True)
+print(all_matrices.shape, selected.shape)  # (2, 2, 2) (1, 2, 2)
+```
+
+Each worker batch can contain pairs from several input groups. On CPU the pairs share one Rayon thread pool. On CUDA or Metal a kernel launch can process pairs from multiple matrices. The output follows input order across all three backends.
+
+Set `diagonal_min_only=True` to keep only square matrices where every diagonal entry is strictly lower than every other entry in its row and its column. Equal energies fail. A one-pair matrix passes and a zero-pair matrix is skipped. If no group passes, the return shape is `(0, R, R)`. The filter compares signed energies in kcal/mol and preserves the original values.
+
+For an oligo-by-target matrix, the diagonal represents the intended partners only if both lists use the same partner order. Off-diagonal entries describe alternative oligo–target pairs. An oligo-by-oligo matrix describes pairings within the oligo pool. The score includes separately folded strands and does not give the concentration of bound duplexes.
+
 ## NVIDIA GPU acceleration with CUDA
 
 ```python
@@ -72,6 +93,8 @@ Each Metal threadgroup processes one ordered pair. Its threads compute cells on 
 ### Benchmark for 1,000 sets of 20 oligonucleotides
 
 Each set contained 20 oligos of 40–60 nucleotides drawn from a different 600-nucleotide template. Adjacent oligos overlapped by 20–30 nucleotides. The benchmark used the Mathews 2004 DNA model at 65 °C. Elapsed time includes creating the calculator and returning all 1,000 matrices to Python.
+
+These timings used 1,000 sequential calls to `matrix()` with parallelism inside each matrix. Run `scripts/benchmark_apple.py` for the batched API or add `--sequential` to reproduce the original calling pattern.
 
 | Hardware | Backend | Time for 1,000 matrices |
 | --- | --- | ---: |

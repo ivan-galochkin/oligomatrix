@@ -9,7 +9,7 @@ import numpy as np
 import RNA
 
 from oligomatrix import EnergyCalculator, energy_matrix
-from check_matrix import MODELS, TARGETS, check_concurrent, check_matrix, model_details, reference, unique_axes
+from check_matrix import MODELS, TARGETS, check_concurrent, check_grouped, check_matrix, model_details, reference, unique_axes
 
 
 def check_model(model, temperature, backend):
@@ -143,6 +143,7 @@ def main():
     if args.benchmark:
         benchmark(args.repeats, args.backend)
     check_edges(args.backend)
+    check_grouped(args.backend)
     for model in MODELS:
         for temperature in (-5.0, 23.75, 37.0, 70.0):
             cells = check_model(model, temperature, args.backend)

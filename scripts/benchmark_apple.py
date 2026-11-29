@@ -45,18 +45,23 @@ def digest(matrices):
     return sha256(np.asarray(matrices, dtype="<f4").tobytes()).hexdigest()
 
 
-def timed(groups, backend):
+def timed(groups, backend, sequential=False):
     start = perf_counter()
     calc = EnergyCalculator(model="mathews2004", temperature=65, threads=8, backend=backend)
-    values = [calc.matrix(group, group) for group in groups]
+    if sequential:
+        values = np.stack([calc.matrix(group, group) for group in groups])
+    else:
+        values = calc.matrices(groups)
     elapsed = perf_counter() - start
-    print(f"{backend} timed at {elapsed:.3f} s for 1000 sets; SHA-256 {digest(values)}", flush=True)
-    return np.stack(values)
+    mode = "sequential" if sequential else "batch"
+    print(f"{backend} {mode} timed at {elapsed:.3f} s for 1000 sets; SHA-256 {digest(values)}", flush=True)
+    return values
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu", choices=("metal", "cuda"), default="metal")
+    parser.add_argument("--sequential", action="store_true", help="use 1,000 separate matrix calls")
     parser.add_argument("--oracle-workers", type=int, help="compute the independent ViennaRNA digest only")
     args = parser.parse_args()
     if args.oracle_workers is not None and args.oracle_workers < 1:
@@ -71,10 +76,10 @@ def main():
             if result != VIENNA_SHA256:
                 raise AssertionError(f"Unexpected ViennaRNA digest: {result}")
         return
-    gpu = timed(groups, args.gpu)
+    gpu = timed(groups, args.gpu, args.sequential)
     if digest(gpu) != VIENNA_SHA256:
         raise AssertionError(f"{args.gpu} matrices differ from the full ViennaRNA 2.8.0 reference")
-    np.testing.assert_array_equal(gpu, timed(groups, "cpu"))
+    np.testing.assert_array_equal(gpu, timed(groups, "cpu", args.sequential))
     for i in (0, 499, 999):
         np.testing.assert_array_equal(gpu[i], vienna(groups[i]))
     print(f"All 400000 {args.gpu}/CPU energies matched the independent ViennaRNA 2.8.0 digest.", flush=True)

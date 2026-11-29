@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -83,6 +83,54 @@ impl<'a> Axis<'a> {
     }
 }
 
+struct MatrixAxes<'a> {
+    rows: Axis<'a>,
+    columns: Axis<'a>,
+    cells: usize,
+}
+
+impl<'a> MatrixAxes<'a> {
+    fn diagonal_is_strict_minimum(&self, cache: &HashMap<Pair, f32>) -> bool {
+        let rows = &self.rows.ids;
+        let columns = &self.columns.ids;
+        for (i, (&row, &column)) in rows.iter().zip(columns).enumerate() {
+            let diagonal = cache[&(row, column)];
+            for (j, (&other_row, &other_column)) in rows.iter().zip(columns).enumerate() {
+                if i != j
+                    && (cache[&(row, other_column)] <= diagonal
+                        || cache[&(other_row, column)] <= diagonal)
+                {
+                    return false;
+                }
+            }
+        }
+        !rows.is_empty()
+    }
+
+    fn pairs(&self) -> impl Iterator<Item = (Pair, &'a [u8], &'a [u8])> + '_ {
+        self.rows.unique.iter().flat_map(|&(i, row)| {
+            self.columns
+                .unique
+                .iter()
+                .map(move |&(j, col)| ((i, j), row, col))
+        })
+    }
+
+    fn assemble(&self, cache: &HashMap<Pair, f32>) -> Result<EnergyMatrix, MatrixError> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.cells)
+            .map_err(|error| MatrixError::Allocation(error.to_string()))?;
+        for &i in &self.rows.ids {
+            values.extend(self.columns.ids.iter().map(|&j| cache[&(i, j)]));
+        }
+        Ok(EnergyMatrix {
+            shape: (self.rows.ids.len(), self.columns.ids.len()),
+            values,
+        })
+    }
+}
+
 pub(crate) struct Job<'a> {
     pair: Pair,
     pub(crate) row: &'a [u8],
@@ -129,70 +177,97 @@ impl MatrixCalculator {
         rows: &[String],
         columns: &[String],
     ) -> Result<EnergyMatrix, MatrixError> {
-        let shape = (rows.len(), columns.len());
+        let axes = self.index_matrix(rows, columns)?;
+        self.compute_missing(std::slice::from_ref(&axes))?;
+        axes.assemble(&self.pairs)
+    }
+
+    /// Fold each row group against its corresponding column group in input order.
+    pub fn matrices(
+        &mut self,
+        rows: &[Vec<String>],
+        columns: &[Vec<String>],
+        diagonal_min_only: bool,
+    ) -> Result<Vec<EnergyMatrix>, MatrixError> {
+        if rows.len() != columns.len() {
+            return Err(MatrixError::InvalidInput(
+                "Both inputs must contain the same number of groups",
+            ));
+        }
+        if diagonal_min_only && rows.iter().zip(columns).any(|(r, c)| r.len() != c.len()) {
+            return Err(MatrixError::InvalidInput(
+                "diagonal_min_only requires square matrices",
+            ));
+        }
+        let axes = rows
+            .iter()
+            .zip(columns)
+            .map(|(r, c)| self.index_matrix(r, c))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.compute_missing(&axes)?;
+        axes.iter()
+            .filter(|matrix| !diagonal_min_only || matrix.diagonal_is_strict_minimum(&self.pairs))
+            .map(|matrix| matrix.assemble(&self.pairs))
+            .collect()
+    }
+
+    fn index_matrix<'a>(
+        &mut self,
+        rows: &'a [String],
+        columns: &'a [String],
+    ) -> Result<MatrixAxes<'a>, MatrixError> {
         let longest_row = validate_axis(rows)?;
         let longest_column = validate_axis(columns)?;
         let cells = rows
             .len()
             .checked_mul(columns.len())
             .ok_or_else(|| MatrixError::Allocation("Matrix too large".into()))?;
-        if cells == 0 {
-            return Ok(EnergyMatrix {
-                shape,
-                values: Vec::new(),
-            });
-        }
-        if longest_row + longest_column > MAX_PAIR_LENGTH {
+        if cells != 0 && longest_row + longest_column > MAX_PAIR_LENGTH {
             return Err(MatrixError::InvalidInput(
                 "Combined fragment length exceeds 32700",
             ));
         }
-        if self.gpu.is_some() && longest_row + longest_column > MAX_BASES {
+        if cells != 0 && self.gpu.is_some() && longest_row + longest_column > MAX_BASES {
             return Err(MatrixError::InvalidInput(
                 "GPU backends support a combined fragment length up to 128; use backend='cpu' for longer pairs",
             ));
         }
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(cells)
-            .map_err(|e| MatrixError::Allocation(e.to_string()))?;
-        let rows = Axis::index(rows, &mut self.ids);
-        let columns = Axis::index(columns, &mut self.ids);
-        self.compute_missing(&rows, &columns)?;
-        for i in rows.ids {
-            values.extend(columns.ids.iter().map(|&j| self.pairs[&(i, j)]));
-        }
-        Ok(EnergyMatrix { shape, values })
+        Ok(MatrixAxes {
+            rows: Axis::index(rows, &mut self.ids),
+            columns: Axis::index(columns, &mut self.ids),
+            cells,
+        })
     }
 
-    fn compute_missing(&mut self, rows: &Axis<'_>, columns: &Axis<'_>) -> Result<(), MatrixError> {
-        let columns: Vec<_> = columns
-            .unique
-            .iter()
-            .map(|&(id, seq)| {
-                let energy = *self
-                    .monomers
-                    .entry(id)
-                    .or_insert_with(|| folding::monomer(seq, &self.params));
-                (id, seq, energy)
-            })
-            .collect();
+    fn compute_missing(&mut self, matrices: &[MatrixAxes<'_>]) -> Result<(), MatrixError> {
+        // Round-robin across matrices so a worker batch can contain unrelated
+        // matrices even when each matrix is larger than a single GPU dispatch.
+        let mut pending: VecDeque<_> = matrices.iter().map(MatrixAxes::pairs).collect();
         let mut jobs = Vec::new();
+        let mut queued = HashSet::new();
         let batch_size = self.gpu.as_ref().map_or(BATCH_SIZE, GpuFold::batch_size);
-        for &(i, row) in &rows.unique {
-            for &(j, column, column_energy) in &columns {
-                if !self.pairs.contains_key(&(i, j)) {
-                    jobs.push(Job {
-                        pair: (i, j),
-                        row,
-                        column,
-                        column_energy,
-                    });
-                    if jobs.len() == batch_size {
-                        self.fold_batch(&jobs)?;
-                        jobs.clear();
-                    }
-                }
+        while let Some(mut pairs) = pending.pop_front() {
+            let Some((pair, row, column)) = pairs.next() else {
+                continue;
+            };
+            pending.push_back(pairs);
+            if self.pairs.contains_key(&pair) || !queued.insert(pair) {
+                continue;
+            }
+            let column_energy = *self
+                .monomers
+                .entry(pair.1)
+                .or_insert_with(|| folding::monomer(column, &self.params));
+            jobs.push(Job {
+                pair,
+                row,
+                column,
+                column_energy,
+            });
+            if jobs.len() == batch_size {
+                self.fold_batch(&jobs)?;
+                jobs.clear();
+                queued.clear();
             }
         }
         self.fold_batch(&jobs)
@@ -258,6 +333,27 @@ mod tests {
             calc.matrix(&rows[..1], &cols[..1]).unwrap().into_values(),
             vec![-0.6]
         );
+    }
+
+    #[test]
+    fn diagonal_filter_checks_rows_columns_and_ties() {
+        let axis = ["A".into(), "C".into()];
+        let mut calc = MatrixCalculator::new(37.0, Model::Turner2004, 1).unwrap();
+        let axes = calc.index_matrix(&axis, &axis).unwrap();
+        for (top_right, bottom_left, expected) in [
+            (-3.0, -2.0, true),
+            (-8.0, -3.0, false), // Diagonal wins in both rows, loses in column 1.
+            (-3.0, -8.0, false), // Diagonal wins in both columns, loses in row 1.
+            (-5.0, -3.0, false), // Tie in column 1.
+        ] {
+            let values = HashMap::from([
+                ((0, 0), -12.0),
+                ((1, 1), -5.0),
+                ((0, 1), top_right),
+                ((1, 0), bottom_left),
+            ]);
+            assert_eq!(axes.diagonal_is_strict_minimum(&values), expected);
+        }
     }
 
     #[test]
