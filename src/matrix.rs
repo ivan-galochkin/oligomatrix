@@ -56,6 +56,59 @@ impl EnergyMatrix {
     }
 }
 
+/// Search limits for the approximate DNA dimer recurrence.
+///
+/// The default uses gap limits of six and disables side branches.
+/// All configurations allow up to two disjoint, unbranched structures per free end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApproximateOptions {
+    /// Maximum total unpaired bases between successive pairs of a single-strand
+    /// stem, summed across the two sides of an internal loop (0–30).
+    pub intra_gap: usize,
+    /// Maximum total unpaired bases in an ordinary internal loop between two
+    /// successive interstrand contacts, summed across the strands (0–30).
+    pub inter_gap: usize,
+    /// Maximum number of disjoint intrachain side stems on one strand between
+    /// two successive interstrand contacts (0–11). The limit applies independently
+    /// at each transition. A value of zero disables these multiloop transitions.
+    pub max_branches: usize,
+    /// Maximum unpaired bases on the other strand in a multiloop transition
+    /// with side stems (0–30). Must be zero when side stems are disabled.
+    pub opposite_gap: usize,
+}
+
+impl Default for ApproximateOptions {
+    fn default() -> Self {
+        Self {
+            intra_gap: 6,
+            inter_gap: 6,
+            max_branches: 0,
+            opposite_gap: 0,
+        }
+    }
+}
+
+impl ApproximateOptions {
+    fn validate(&self) -> Result<(), MatrixError> {
+        if self.intra_gap > 30 || self.inter_gap > 30 || self.opposite_gap > 30 {
+            return Err(MatrixError::InvalidInput(
+                "intra_gap, inter_gap and opposite_gap must each be between 0 and 30",
+            ));
+        }
+        if self.max_branches > 11 {
+            return Err(MatrixError::InvalidInput(
+                "max_branches must be between 0 and 11",
+            ));
+        }
+        if self.max_branches == 0 && self.opposite_gap != 0 {
+            return Err(MatrixError::InvalidInput(
+                "opposite_gap must be zero when max_branches is zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Computes approximate, ordered DNA MFE matrices on CUDA using the Mathews 2004 model.
 pub struct ApproximateMatrixCalculator {
     gpu: ApproximateFold,
@@ -66,14 +119,23 @@ impl ApproximateMatrixCalculator {
     /// The recurrence uses min_loop_size=0 and allows up to six unpaired bases
     /// between successive inter-strand contacts, summed across both strands.
     pub fn new(temperature: f64) -> Result<Self, MatrixError> {
+        Self::with_options(temperature, ApproximateOptions::default())
+    }
+
+    /// Create a calculator using the supplied limits at 37, 60 or 65 °C.
+    pub fn with_options(
+        temperature: f64,
+        options: ApproximateOptions,
+    ) -> Result<Self, MatrixError> {
         if ![37.0, 60.0, 65.0].contains(&temperature) {
             return Err(MatrixError::InvalidInput(
                 "Approximate CUDA folding supports temperatures of 37, 60 or 65 degrees Celsius",
             ));
         }
+        options.validate()?;
         let params = Params::shared(Model::Mathews2004, temperature)?;
         Ok(Self {
-            gpu: ApproximateFold::new(&params)?,
+            gpu: ApproximateFold::new(&params, options)?,
         })
     }
 
@@ -363,6 +425,58 @@ mod tests {
                 Err(MatrixError::InvalidInput(_))
             ));
         }
+    }
+
+    #[test]
+    fn approximate_search_limits_are_checked_before_opening_cuda() {
+        let defaults = ApproximateOptions::default();
+        assert_eq!(
+            (
+                defaults.intra_gap,
+                defaults.inter_gap,
+                defaults.max_branches,
+                defaults.opposite_gap
+            ),
+            (6, 6, 0, 0)
+        );
+        for invalid in [
+            ApproximateOptions {
+                intra_gap: 31,
+                ..defaults
+            },
+            ApproximateOptions {
+                inter_gap: 31,
+                ..defaults
+            },
+            ApproximateOptions {
+                max_branches: 12,
+                ..defaults
+            },
+            ApproximateOptions {
+                max_branches: 1,
+                opposite_gap: 31,
+                ..defaults
+            },
+            ApproximateOptions {
+                opposite_gap: 2,
+                ..defaults
+            },
+        ] {
+            assert!(matches!(
+                ApproximateMatrixCalculator::with_options(37.0, invalid),
+                Err(MatrixError::InvalidInput(_))
+            ));
+        }
+        assert!(
+            ApproximateOptions {
+                intra_gap: 0,
+                inter_gap: 30,
+                max_branches: 11,
+                opposite_gap: 30,
+            }
+            .validate()
+            .is_ok()
+        );
     }
 
     #[test]

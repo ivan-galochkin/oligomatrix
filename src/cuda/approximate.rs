@@ -5,7 +5,7 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 
-use crate::{MatrixError, params::Params};
+use crate::{ApproximateOptions, MatrixError, params::Params};
 
 const MAX_LENGTH: usize = 60;
 
@@ -17,22 +17,36 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn shared() -> Result<Self, MatrixError> {
-        static KERNELS: Mutex<Option<Kernels>> = Mutex::new(None);
+    fn shared(configured: bool) -> Result<Self, MatrixError> {
+        static KERNELS: Mutex<[Option<Kernels>; 2]> = Mutex::new([None, None]);
         let mut cache = KERNELS
             .lock()
             .map_err(|_| MatrixError::Runtime("CUDA initialization lock poisoned".into()))?;
-        if let Some(kernels) = cache.as_ref() {
+        let cached = &mut cache[usize::from(configured)];
+        if let Some(kernels) = cached.as_ref() {
             return Ok(kernels.clone());
         }
+        let (ptx, profiles, pairs) = if configured {
+            (
+                include_str!("approximate_configured.ptx"),
+                "strand_profiles_limited",
+                "pair_energies_limited",
+            )
+        } else {
+            (
+                include_str!("approximate.ptx"),
+                "strand_profiles",
+                "pair_energies",
+            )
+        };
         let context = super::driver::open_context()?;
-        let module = context.load_module(Ptx::from_src(include_str!("approximate.ptx")))?;
+        let module = context.load_module(Ptx::from_src(ptx))?;
         let kernels = Self {
-            profiles: module.load_function("strand_profiles")?,
-            pairs: module.load_function("pair_energies")?,
+            profiles: module.load_function(profiles)?,
+            pairs: module.load_function(pairs)?,
             context,
         };
-        *cache = Some(kernels.clone());
+        *cached = Some(kernels.clone());
         Ok(kernels)
     }
 }
@@ -41,17 +55,19 @@ pub(crate) struct ApproximateFold {
     kernels: Kernels,
     stream: Arc<CudaStream>,
     tables: CudaSlice<i32>,
+    options: ApproximateOptions,
 }
 
 impl ApproximateFold {
-    pub(crate) fn new(params: &Params) -> Result<Self, MatrixError> {
-        let kernels = Kernels::shared()?;
+    pub(crate) fn new(params: &Params, options: ApproximateOptions) -> Result<Self, MatrixError> {
+        let kernels = Kernels::shared(options != ApproximateOptions::default())?;
         let stream = kernels.context.new_stream()?;
         let tables = stream.clone_htod(&params.gpu_tables())?;
         Ok(Self {
             kernels,
             stream,
             tables,
+            options,
         })
     }
 
@@ -91,8 +107,14 @@ impl ApproximateFold {
         }
         let stream = &self.stream;
         let tokens = stream.clone_htod(&tokens)?;
-        // SAFETY: the first launch writes both complete 61-element profiles for every strand.
-        let mut profiles = unsafe { stream.alloc::<i32>(n * 2 * (MAX_LENGTH + 1)) }?;
+        // Each strand has two tail profiles. The branch kernel appends the
+        // best side-stem cost for intervals in a 60-by-60 window table.
+        let mut profile_stride = 2 * (MAX_LENGTH + 1);
+        if self.options.max_branches > 0 {
+            profile_stride += MAX_LENGTH * MAX_LENGTH;
+        }
+        // SAFETY: the first launch writes all profile entries used by the second launch.
+        let mut profiles = unsafe { stream.alloc::<i32>(n * profile_stride) }?;
         // SAFETY: each block in the second launch writes its own output cell.
         let mut output = unsafe { stream.alloc::<f32>(cells) }?;
         let grid = |blocks: usize| LaunchConfig {
@@ -102,13 +124,21 @@ impl ApproximateFold {
         };
         let width = width as i32;
         let count = n as i32;
+        let limited = self.options != ApproximateOptions::default();
+        let intra_gap = self.options.intra_gap as i32;
+        let inter_gap = self.options.inter_gap as i32;
+        let max_branches = self.options.max_branches as i32;
+        let opposite_gap = self.options.opposite_gap as i32;
         let mut launch = stream.launch_builder(&self.kernels.profiles);
         launch
             .arg(&tokens)
             .arg(&self.tables)
             .arg(&mut profiles)
             .arg(&width);
-        // SAFETY: arguments follow strand_profiles' ABI. Tokens cover n rows of width columns.
+        if limited {
+            launch.arg(&intra_gap).arg(&max_branches);
+        }
+        // SAFETY: arguments match the selected profile kernel and tokens cover n rows of width columns.
         unsafe { launch.launch(grid(n)) }?;
         let mut launch = stream.launch_builder(&self.kernels.pairs);
         launch
@@ -118,7 +148,10 @@ impl ApproximateFold {
             .arg(&mut output)
             .arg(&count)
             .arg(&width);
-        // SAFETY: arguments follow pair_energies' ABI. Both kernels use this stream, in order.
+        if limited {
+            launch.arg(&inter_gap).arg(&max_branches).arg(&opposite_gap);
+        }
+        // SAFETY: arguments match the selected pair kernel. Both kernels use this stream in order.
         unsafe { launch.launch(grid(cells)) }?;
         let result = stream.clone_dtoh(&output)?;
         stream.synchronize()?;

@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "oligomatrix"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "cudarc",
  "numpy",

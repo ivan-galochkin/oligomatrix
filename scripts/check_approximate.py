@@ -4,7 +4,7 @@ from hashlib import sha256, shake_256
 
 import numpy as np
 
-from oligomatrix import ApproximateEnergyCalculator, approximate_energy_matrix
+from oligomatrix import ApproximateEnergyCalculator, EnergyCalculator, approximate_energy_matrix
 
 
 # SHA-256 of little-endian, row-major float32 output from the original Mathews 2004
@@ -13,6 +13,20 @@ EXPECTED = {
     37: "1ef9f8e0c2c719c7f1a9e2843cac227656d86704b27a9c1a93b94f72b01158d6",
     60: "0a29f9a39c44e8de3fed56c9ea660b6e0db5b7ab2ae4c1c471a4a713c4cd503f",
     65: "3fd203deef9b010761490dbbc3caea09d32cba23502720a3395a9f7e368ea3f4",
+}
+
+# Hashes from the independent research kernels. Keys give temperature, intra and
+# inter gap limits, number of side stems per transition, and opposite-arm gap.
+CONFIGURED = {
+    (37, 6, 6, 1, 2): "7028158c85c64fbba3e68003402bfb325372da83c0624e3045752d6ee3f77272",
+    (37, 12, 12, 1, 0): "72f11edcf3724ba789ce09dc466c8bef22818f67e550f469515588e7bf3ae9e4",
+    (37, 16, 16, 1, 2): "6466404a277898795be45560da67b93af16adc1f2849b257692ef0ef337d8d19",
+    (60, 4, 4, 0, 0): "76cdc0ec89ee8f27822787a36e1eedb9266159ecb3e9a4fb4338a682d83ef4e5",
+    (65, 4, 4, 0, 0): "c2cf6e02d7371817b6ae37e3c87f67fa284a7edc1a05cd7b8eb792ad40d91852",
+    (60, 6, 2, 0, 0): "cf80af8882671872bbe0b7a3b85b19e204eb9ab401c893c2b9512ea1d1e019d7",
+    (65, 2, 6, 0, 0): "425ce356b0a73c9d1e22a52176e02283fc3de9218da8e7ad6f4658c53e9aa11b",
+    (60, 6, 6, 1, 0): "c0b8365ebd541271c44c26a2e9f7d0100e5f8834db6136d2f9831349d290ba64",
+    (65, 6, 6, 1, 2): "f3c89c11d8f56b607fad67debfe917fdc1da2d3f9d42f3bbdecfb0162c8cd873",
 }
 
 
@@ -24,6 +38,26 @@ def test_panel():
         raw = shake_256(f"oligomatrix-cuda-{i}".encode("ascii")).digest(length)
         panel.append("".join("ACGT"[byte % 4] for byte in raw))
     return panel
+
+
+def check_multiple_branches():
+    # Two reproducible random pairs for which additional side stems change
+    # the optimum. The last column also agrees with the exact reference.
+    cases = [(0, 7, 10, [-14.8, -14.9, -14.9, -14.9]),
+             (7, 1, 18, [-18.7, -18.7, -19.3, -19.3])]
+    reference = EnergyCalculator(temperature=37, model="mathews2004", backend="cpu")
+    for seed, i, j, expected in cases:
+        panel = []
+        for strand in (i, j):
+            raw = shake_256(f"branch-check-{seed}-{strand}".encode("ascii")).digest(60)
+            panel.append("".join("ACGT"[byte % 4] for byte in raw))
+        observed = [
+            approximate_energy_matrix(panel, temperature=37, max_branches=count,
+                                      intra_gap=16, inter_gap=16, opposite_gap=2)[0, 1]
+            for count in (1, 2, 3, 11)
+        ]
+        np.testing.assert_array_equal(observed, np.asarray(expected, dtype=np.float32))
+        assert observed[-1] == reference.matrix(panel[:1], panel[1:])[0, 0]
 
 
 def main():
@@ -50,6 +84,24 @@ def main():
             with np.testing.assert_raises(ValueError):
                 calculator.matrix([invalid])
         print(f"{temperature} C: 400 ordered energies match the research CUDA result bit for bit.")
+
+    for (temperature, intra, inter, branches, opposite), expected in CONFIGURED.items():
+        options = dict(temperature=temperature, intra_gap=intra, inter_gap=inter,
+                       max_branches=branches, opposite_gap=opposite)
+        calculator = ApproximateEnergyCalculator(**options)
+        result = calculator.matrix(panel)
+        assert sha256(result.astype("<f4", copy=False).tobytes()).hexdigest() == expected, options
+        indices = [5, 6, 0, 5]
+        subset = [panel[i] for i in indices]
+        np.testing.assert_array_equal(approximate_energy_matrix(subset, **options),
+                                      result[np.ix_(indices, indices)])
+    print(f"{len(CONFIGURED)} configurable searches match the reference CUDA kernels.")
+    check_multiple_branches()
+
+    for options in (dict(max_branches=-1), dict(max_branches=12), dict(intra_gap=31),
+                    dict(inter_gap=-1), dict(opposite_gap=1), dict(max_branches=1, opposite_gap=31)):
+        with np.testing.assert_raises(ValueError):
+            ApproximateEnergyCalculator(**options)
 
 
 if __name__ == "__main__":

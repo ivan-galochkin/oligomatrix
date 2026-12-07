@@ -41,7 +41,8 @@ def main():
     parser.add_argument("--check", action="store_true", help="verify sources without loading CUDA")
     args = parser.parse_args()
     for source_name, includes in (("fold.cu", ("energy.h", "fold.h")),
-                                  ("approximate.cu", ("energy.h",))):
+                                  ("approximate.cu", ("energy.h",)),
+                                  ("approximate_configured.cu", ("energy.h",))):
         source_path = KERNEL / source_name
         source = source_path.read_text(encoding="utf-8").encode()
         headers = {name.encode(): (KERNEL.parent / "gpu" / name).read_text(encoding="utf-8").encode()

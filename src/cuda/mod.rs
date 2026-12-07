@@ -9,13 +9,13 @@ pub(crate) use driver::CudaFold;
 
 #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 mod unavailable {
-    use crate::{MatrixError, matrix::Job, params::Params};
+    use crate::{ApproximateOptions, MatrixError, matrix::Job, params::Params};
 
     pub(crate) struct CudaFold;
     pub(crate) struct ApproximateFold;
 
     impl ApproximateFold {
-        pub(crate) fn new(_: &Params) -> Result<Self, MatrixError> {
+        pub(crate) fn new(_: &Params, _: ApproximateOptions) -> Result<Self, MatrixError> {
             Err(MatrixError::Runtime(
                 "CUDA is unavailable in this build".into(),
             ))

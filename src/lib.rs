@@ -12,5 +12,7 @@ mod python;
 mod workers;
 
 pub use error::MatrixError;
-pub use matrix::{ApproximateMatrixCalculator, Backend, EnergyMatrix, MatrixCalculator};
+pub use matrix::{
+    ApproximateMatrixCalculator, ApproximateOptions, Backend, EnergyMatrix, MatrixCalculator,
+};
 pub use params::Model;

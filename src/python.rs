@@ -7,7 +7,9 @@ use pyo3::{
     prelude::*,
 };
 
-use crate::{ApproximateMatrixCalculator, EnergyMatrix, MatrixCalculator, MatrixError};
+use crate::{
+    ApproximateMatrixCalculator, ApproximateOptions, EnergyMatrix, MatrixCalculator, MatrixError,
+};
 
 struct GroupInput {
     groups: Vec<Vec<String>>,
@@ -65,6 +67,10 @@ fn into_numpy_matrix(py: Python<'_>, matrix: EnergyMatrix) -> PyResult<Bound<'_,
 
 /// Approximate CUDA folding for DNA panels using Mathews 2004 and min_loop_size=0.
 /// The supported temperatures are 37, 60 and 65 °C.
+/// max_branches bounds the number of disjoint side stems on one arm of each
+/// transition between successive interstrand contacts (default 0, maximum 11).
+/// intra_gap and inter_gap bound unpaired bases on ordinary loop transitions.
+/// opposite_gap bounds unpaired bases on the other arm of a branched transition.
 #[pyclass]
 struct ApproximateEnergyCalculator {
     inner: ApproximateMatrixCalculator,
@@ -73,9 +79,27 @@ struct ApproximateEnergyCalculator {
 #[pymethods]
 impl ApproximateEnergyCalculator {
     #[new]
-    #[pyo3(signature = (*, temperature=37.0))]
-    fn new(py: Python<'_>, temperature: f64) -> PyResult<Self> {
-        let inner = py.detach(|| ApproximateMatrixCalculator::new(temperature))?;
+    #[pyo3(signature = (*, temperature=37.0, max_branches=0, intra_gap=6, inter_gap=6, opposite_gap=0))]
+    fn new(
+        py: Python<'_>,
+        temperature: f64,
+        max_branches: i64,
+        intra_gap: i64,
+        inter_gap: i64,
+        opposite_gap: i64,
+    ) -> PyResult<Self> {
+        fn nonnegative(value: i64, name: &str) -> PyResult<usize> {
+            usize::try_from(value)
+                .map_err(|_| PyValueError::new_err(format!("{name} must be a nonnegative integer")))
+        }
+        let options = ApproximateOptions {
+            max_branches: nonnegative(max_branches, "max_branches")?,
+            intra_gap: nonnegative(intra_gap, "intra_gap")?,
+            inter_gap: nonnegative(inter_gap, "inter_gap")?,
+            opposite_gap: nonnegative(opposite_gap, "opposite_gap")?,
+        };
+        let inner =
+            py.detach(|| ApproximateMatrixCalculator::with_options(temperature, options))?;
         Ok(Self { inner })
     }
 
@@ -96,14 +120,27 @@ impl ApproximateEnergyCalculator {
 /// Use 1–60 uppercase A/C/G/T bases per strand and a temperature of 37, 60 or 65 °C.
 /// Returns a square float32 array in kcal/mol. Reuse ApproximateEnergyCalculator
 /// to share CUDA initialization across calls at the same temperature.
+/// The branch and gap settings have the same meaning as on ApproximateEnergyCalculator.
 #[pyfunction]
-#[pyo3(signature = (panel, *, temperature=37.0))]
+#[pyo3(signature = (panel, *, temperature=37.0, max_branches=0, intra_gap=6, inter_gap=6, opposite_gap=0))]
 fn approximate_energy_matrix<'py>(
     py: Python<'py>,
     panel: Vec<String>,
     temperature: f64,
+    max_branches: i64,
+    intra_gap: i64,
+    inter_gap: i64,
+    opposite_gap: i64,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    ApproximateEnergyCalculator::new(py, temperature)?.matrix(py, panel)
+    ApproximateEnergyCalculator::new(
+        py,
+        temperature,
+        max_branches,
+        intra_gap,
+        inter_gap,
+        opposite_gap,
+    )?
+    .matrix(py, panel)
 }
 
 #[pyclass]

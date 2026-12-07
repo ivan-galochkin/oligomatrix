@@ -73,9 +73,38 @@ oligos = ["GATACG", "TCGATG", "GCTAGATC"]
 matrix = calc.matrix(oligos)  # shape (3, 3), numpy.float32, kcal/mol
 ```
 
-For a single panel, use `approximate_energy_matrix(oligos, temperature=65.0)`. In Rust use `ApproximateMatrixCalculator::new(65.0)?.matrix(&oligos)?`. The approximation computes reusable single-strand folding profiles, then evaluates both directions of every pair. It permits up to six unpaired bases in total between successive contacts and up to two disjoint, unbranched structures per free end. The limits reduce the search space and can raise the predicted energy.
+For a single panel, use `approximate_energy_matrix(oligos, temperature=65.0)`. Both Python entry points accept the same optional search limits. For example, this enables one side stem per transition at 37 °C:
 
-Across 10,000 panels at the three supported temperatures, all four million float32 energies from the native CUDA implementation matched the corresponding research results bit for bit. On the 3,334 panels tested at 65 °C, the mean absolute error against the exact calculation was 0.117 kcal/mol and the 99th percentile of absolute error was 1.83 kcal/mol. To verify an installation against fixed reference outputs at all three temperatures, run `python scripts/check_approximate.py` on an NVIDIA GPU.
+```python
+calc = ApproximateEnergyCalculator(
+    temperature=37.0, max_branches=1, intra_gap=12, inter_gap=12, opposite_gap=0,
+)
+matrix = calc.matrix(oligos)
+```
+
+| Keyword | Default | Range | Meaning |
+|---|---:|---:|---|
+| `max_branches` | 0 | 0–11 | Maximum number of disjoint, unbranched stems on one strand between two successive interstrand contacts. The allowance starts again at each transition. |
+| `intra_gap` | 6 | 0–30 | Maximum total unpaired bases on both sides of an ordinary internal loop within a strand. |
+| `inter_gap` | 6 | 0–30 | Maximum total unpaired bases on both sides between two successive interstrand contacts in an ordinary internal loop. |
+| `opposite_gap` | 0 | 0–30 | Maximum unpaired bases on the other strand across from the side stems. Use 0 when `max_branches=0`. |
+
+With `max_branches=2`, for example, the search considers zero, one, or two side stems per transition. The side stems may be on either strand. The algorithm also considers up to two disjoint unbranched structures on each free end for every setting. Increasing a limit expands the set of structures considered. The original 0.7 search uses the defaults in the table.
+
+The 37 °C research configurations `u6_branch2`, `u12_branch0`, and `u16_branch2` each use **one** side stem. The number after `branch` in these historical names denotes `opposite_gap`. To reproduce them, set `max_branches=1`, set both `intra_gap` and `inter_gap` to 6, 12, or 16 respectively, and set `opposite_gap` to 2, 0, or 2 respectively. The 60 °C and 65 °C gap-4 configuration uses `max_branches=0, intra_gap=4, inter_gap=4`.
+
+Rust callers can use `ApproximateMatrixCalculator::new(65.0)?` with defaults, or pass options explicitly:
+
+```rust
+use oligomatrix::{ApproximateMatrixCalculator, ApproximateOptions};
+
+let options = ApproximateOptions {
+    max_branches: 1, intra_gap: 12, inter_gap: 12, ..Default::default()
+};
+let calculator = ApproximateMatrixCalculator::with_options(37.0, options)?;
+```
+
+Across 10,000 panels at the three supported temperatures, all four million float32 energies from the default native CUDA implementation matched the corresponding research results bit for bit. On the 3,334 panels tested at 65 °C, its mean absolute error against the exact calculation was 0.117 kcal/mol and the 99th percentile of absolute error was 1.83 kcal/mol. To verify an installation against fixed reference outputs at all three temperatures, run `python scripts/check_approximate.py` on an NVIDIA GPU.
 
 ### CUDA benchmark against ViennaRNA
 
