@@ -9,6 +9,38 @@ use crate::{ApproximateOptions, MatrixError, params::Params};
 
 const MAX_LENGTH: usize = 60;
 
+#[derive(Clone, Copy)]
+enum Program {
+    FixedFour,
+    FixedSix,
+    Configured {
+        intra_gap: i32,
+        inter_gap: i32,
+        max_branches: i32,
+        opposite_gap: i32,
+    },
+}
+
+impl From<ApproximateOptions> for Program {
+    fn from(options: ApproximateOptions) -> Self {
+        match (
+            options.intra_gap,
+            options.inter_gap,
+            options.max_branches,
+            options.opposite_gap,
+        ) {
+            (4, 4, 0, 0) => Self::FixedFour,
+            (6, 6, 0, 0) => Self::FixedSix,
+            (intra, inter, branches, opposite) => Self::Configured {
+                intra_gap: intra as i32,
+                inter_gap: inter as i32,
+                max_branches: branches as i32,
+                opposite_gap: opposite as i32,
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Kernels {
     context: Arc<CudaContext>,
@@ -17,28 +49,35 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn shared(configured: bool) -> Result<Self, MatrixError> {
-        static KERNELS: Mutex<[Option<Kernels>; 2]> = Mutex::new([None, None]);
-        let mut cache = KERNELS
-            .lock()
-            .map_err(|_| MatrixError::Runtime("CUDA initialization lock poisoned".into()))?;
-        let cached = &mut cache[usize::from(configured)];
-        if let Some(kernels) = cached.as_ref() {
-            return Ok(kernels.clone());
-        }
-        let (ptx, profiles, pairs) = if configured {
-            (
-                include_str!("approximate_configured.ptx"),
-                "strand_profiles_limited",
-                "pair_energies_limited",
-            )
-        } else {
-            (
+    fn shared(program: Program) -> Result<Self, MatrixError> {
+        static KERNELS: Mutex<[Option<Kernels>; 3]> = Mutex::new([None, None, None]);
+        let (slot, ptx, profiles, pairs) = match program {
+            Program::FixedSix => (
+                0,
                 include_str!("approximate.ptx"),
                 "strand_profiles",
                 "pair_energies",
-            )
+            ),
+            Program::FixedFour => (
+                1,
+                include_str!("approximate_u4.ptx"),
+                "strand_profiles",
+                "pair_energies",
+            ),
+            Program::Configured { .. } => (
+                2,
+                include_str!("approximate_configured.ptx"),
+                "strand_profiles_limited",
+                "pair_energies_limited",
+            ),
         };
+        let mut cache = KERNELS
+            .lock()
+            .map_err(|_| MatrixError::Runtime("CUDA initialization lock poisoned".into()))?;
+        let cached = &mut cache[slot];
+        if let Some(kernels) = cached.as_ref() {
+            return Ok(kernels.clone());
+        }
         let context = super::driver::open_context()?;
         let module = context.load_module(Ptx::from_src(ptx))?;
         let kernels = Self {
@@ -55,19 +94,20 @@ pub(crate) struct ApproximateFold {
     kernels: Kernels,
     stream: Arc<CudaStream>,
     tables: CudaSlice<i32>,
-    options: ApproximateOptions,
+    program: Program,
 }
 
 impl ApproximateFold {
     pub(crate) fn new(params: &Params, options: ApproximateOptions) -> Result<Self, MatrixError> {
-        let kernels = Kernels::shared(options != ApproximateOptions::default())?;
+        let program = Program::from(options);
+        let kernels = Kernels::shared(program)?;
         let stream = kernels.context.new_stream()?;
         let tables = stream.clone_htod(&params.gpu_tables())?;
         Ok(Self {
             kernels,
             stream,
             tables,
-            options,
+            program,
         })
     }
 
@@ -110,7 +150,13 @@ impl ApproximateFold {
         // Each strand has two tail profiles. The branch kernel appends the
         // best side-stem cost for intervals in a 60-by-60 window table.
         let mut profile_stride = 2 * (MAX_LENGTH + 1);
-        if self.options.max_branches > 0 {
+        if matches!(
+            self.program,
+            Program::Configured {
+                max_branches: 1..,
+                ..
+            }
+        ) {
             profile_stride += MAX_LENGTH * MAX_LENGTH;
         }
         // SAFETY: the first launch writes all profile entries used by the second launch.
@@ -124,19 +170,19 @@ impl ApproximateFold {
         };
         let width = width as i32;
         let count = n as i32;
-        let limited = self.options != ApproximateOptions::default();
-        let intra_gap = self.options.intra_gap as i32;
-        let inter_gap = self.options.inter_gap as i32;
-        let max_branches = self.options.max_branches as i32;
-        let opposite_gap = self.options.opposite_gap as i32;
         let mut launch = stream.launch_builder(&self.kernels.profiles);
         launch
             .arg(&tokens)
             .arg(&self.tables)
             .arg(&mut profiles)
             .arg(&width);
-        if limited {
-            launch.arg(&intra_gap).arg(&max_branches);
+        if let Program::Configured {
+            intra_gap,
+            max_branches,
+            ..
+        } = &self.program
+        {
+            launch.arg(intra_gap).arg(max_branches);
         }
         // SAFETY: arguments match the selected profile kernel and tokens cover n rows of width columns.
         unsafe { launch.launch(grid(n)) }?;
@@ -148,8 +194,14 @@ impl ApproximateFold {
             .arg(&mut output)
             .arg(&count)
             .arg(&width);
-        if limited {
-            launch.arg(&inter_gap).arg(&max_branches).arg(&opposite_gap);
+        if let Program::Configured {
+            inter_gap,
+            max_branches,
+            opposite_gap,
+            ..
+        } = &self.program
+        {
+            launch.arg(inter_gap).arg(max_branches).arg(opposite_gap);
         }
         // SAFETY: arguments match the selected pair kernel. Both kernels use this stream in order.
         unsafe { launch.launch(grid(cells)) }?;
