@@ -7,7 +7,7 @@ use pyo3::{
     prelude::*,
 };
 
-use crate::{MatrixCalculator, MatrixError};
+use crate::{ApproximateMatrixCalculator, EnergyMatrix, MatrixCalculator, MatrixError};
 
 struct GroupInput {
     groups: Vec<Vec<String>>,
@@ -57,6 +57,55 @@ impl From<MatrixError> for PyErr {
     }
 }
 
+fn into_numpy_matrix(py: Python<'_>, matrix: EnergyMatrix) -> PyResult<Bound<'_, PyArray2<f32>>> {
+    let array = Array2::from_shape_vec(matrix.shape(), matrix.into_values())
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(array.into_pyarray(py))
+}
+
+/// Approximate CUDA folding for DNA panels using Mathews 2004 and min_loop_size=0.
+/// The supported temperatures are 37, 60 and 65 °C.
+#[pyclass]
+struct ApproximateEnergyCalculator {
+    inner: ApproximateMatrixCalculator,
+}
+
+#[pymethods]
+impl ApproximateEnergyCalculator {
+    #[new]
+    #[pyo3(signature = (*, temperature=37.0))]
+    fn new(py: Python<'_>, temperature: f64) -> PyResult<Self> {
+        let inner = py.detach(|| ApproximateMatrixCalculator::new(temperature))?;
+        Ok(Self { inner })
+    }
+
+    /// Return an independent N × N float32 MFE matrix in kcal/mol.
+    /// Each strand in the panel must contain 1–60 uppercase A/C/G/T bases.
+    /// The entry at [i, j] is the energy of the ordered pair (panel[i], panel[j]).
+    fn matrix<'py>(
+        &self,
+        py: Python<'py>,
+        panel: Vec<String>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let result = py.detach(|| self.inner.matrix(&panel))?;
+        into_numpy_matrix(py, result)
+    }
+}
+
+/// Compute the approximate, ordered MFE matrix for a panel of DNA strands on CUDA.
+/// Use 1–60 uppercase A/C/G/T bases per strand and a temperature of 37, 60 or 65 °C.
+/// Returns a square float32 array in kcal/mol. Reuse ApproximateEnergyCalculator
+/// to share CUDA initialization across calls at the same temperature.
+#[pyfunction]
+#[pyo3(signature = (panel, *, temperature=37.0))]
+fn approximate_energy_matrix<'py>(
+    py: Python<'py>,
+    panel: Vec<String>,
+    temperature: f64,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    ApproximateEnergyCalculator::new(py, temperature)?.matrix(py, panel)
+}
+
 #[pyclass]
 struct EnergyCalculator {
     inner: MatrixCalculator,
@@ -95,9 +144,7 @@ impl EnergyCalculator {
         columns: Vec<String>,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let result = py.detach(|| self.inner.matrix(&rows, &columns))?;
-        let array = Array2::from_shape_vec(result.shape(), result.into_values())
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(array.into_pyarray(py))
+        into_numpy_matrix(py, result)
     }
 
     /// Compute matching groups in parallel. Optionally keep only strict row and column diagonal minima.
@@ -174,7 +221,9 @@ fn energy_matrices<'py>(
 #[pymodule]
 fn oligomatrix(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("OPENMP_ENABLED", false)?;
+    m.add_class::<ApproximateEnergyCalculator>()?;
     m.add_class::<EnergyCalculator>()?;
+    m.add_function(wrap_pyfunction!(approximate_energy_matrix, m)?)?;
     m.add_function(wrap_pyfunction!(energy_matrix, m)?)?;
     m.add_function(wrap_pyfunction!(energy_matrices, m)?)?;
     Ok(())

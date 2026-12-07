@@ -18,6 +18,28 @@ impl From<DriverError> for MatrixError {
     }
 }
 
+pub(super) fn open_context() -> Result<Arc<CudaContext>, MatrixError> {
+    // SAFETY: probe the system driver before cudarc attempts to resolve its symbols.
+    if !unsafe { sys::is_culib_present() } {
+        return Err(MatrixError::Runtime("CUDA driver was not found".into()));
+    }
+    let mut version = 0;
+    // SAFETY: the driver writes one integer to a valid host pointer.
+    unsafe { sys::cuDriverGetVersion(&mut version) }.result()?;
+    if version < 12090 {
+        return Err(MatrixError::Runtime(
+            "The bundled kernel requires an NVIDIA driver supporting CUDA 12.9 or later".into(),
+        ));
+    }
+    let context = CudaContext::new(0)?;
+    if context.compute_capability()? < (7, 5) {
+        return Err(MatrixError::Runtime(
+            "The bundled kernel requires NVIDIA compute capability 7.5 or later".into(),
+        ));
+    }
+    Ok(context)
+}
+
 #[derive(Clone)]
 struct Kernel {
     context: Arc<CudaContext>,
@@ -33,24 +55,7 @@ impl Kernel {
         if let Some(kernel) = cached.as_ref() {
             return Ok(kernel.clone());
         }
-        // SAFETY: probe the system driver before cudarc attempts to resolve its symbols.
-        if !unsafe { sys::is_culib_present() } {
-            return Err(MatrixError::Runtime("CUDA driver was not found".into()));
-        }
-        let mut version = 0;
-        // SAFETY: the driver writes one integer to a valid host pointer.
-        unsafe { sys::cuDriverGetVersion(&mut version) }.result()?;
-        if version < 12090 {
-            return Err(MatrixError::Runtime(
-                "The bundled kernel requires an NVIDIA driver supporting CUDA 12.9 or later".into(),
-            ));
-        }
-        let context = CudaContext::new(0)?;
-        if context.compute_capability()? < (7, 5) {
-            return Err(MatrixError::Runtime(
-                "The bundled kernel requires NVIDIA compute capability 7.5 or later".into(),
-            ));
-        }
+        let context = open_context()?;
         let module = context.load_module(Ptx::from_src(include_str!("fold.ptx")))?;
         let function = module.load_function("fold")?;
         let kernel = Kernel { context, function };

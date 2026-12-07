@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
+use crate::cuda::ApproximateFold;
 use crate::gpu::{GpuFold, MAX_BASES};
 use crate::params::Params;
 use crate::workers::Workers;
@@ -52,6 +53,39 @@ impl EnergyMatrix {
 
     pub fn into_values(self) -> Vec<f32> {
         self.values
+    }
+}
+
+/// Computes approximate, ordered DNA MFE matrices on CUDA using the Mathews 2004 model.
+pub struct ApproximateMatrixCalculator {
+    gpu: ApproximateFold,
+}
+
+impl ApproximateMatrixCalculator {
+    /// Create a calculator at one of the reference temperatures (37, 60 or 65 °C).
+    /// The recurrence uses min_loop_size=0 and allows up to six unpaired bases
+    /// between successive inter-strand contacts, summed across both strands.
+    pub fn new(temperature: f64) -> Result<Self, MatrixError> {
+        if ![37.0, 60.0, 65.0].contains(&temperature) {
+            return Err(MatrixError::InvalidInput(
+                "Approximate CUDA folding supports temperatures of 37, 60 or 65 degrees Celsius",
+            ));
+        }
+        let params = Params::shared(Model::Mathews2004, temperature)?;
+        Ok(Self {
+            gpu: ApproximateFold::new(&params)?,
+        })
+    }
+
+    /// Fold all ordered pairs in the supplied panel, including homodimers.
+    /// Each strand must contain 1–60 uppercase A/C/G/T bases. A panel of N strands
+    /// yields an N × N row-major matrix of energies in kcal/mol, in input order.
+    pub fn matrix(&self, panel: &[String]) -> Result<EnergyMatrix, MatrixError> {
+        let values = self.gpu.fold(panel)?;
+        Ok(EnergyMatrix {
+            shape: (panel.len(), panel.len()),
+            values,
+        })
     }
 }
 
@@ -320,6 +354,16 @@ fn validate_axis(sequences: &[String]) -> Result<usize, MatrixError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approximate_model_rejects_unvalidated_temperatures_before_opening_cuda() {
+        for temperature in [f64::NAN, f64::INFINITY, 64.5] {
+            assert!(matches!(
+                ApproximateMatrixCalculator::new(temperature),
+                Err(MatrixError::InvalidInput(_))
+            ));
+        }
+    }
 
     #[test]
     fn ordered_matrix_and_cached_pairs_are_available_without_python() {

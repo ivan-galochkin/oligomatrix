@@ -55,14 +55,16 @@ jobs:
           CUDA_VISIBLE_DEVICES: '-1'
         run: |
           python - <<'PY'
-          from oligomatrix import energy_matrix
+          from oligomatrix import approximate_energy_matrix, energy_matrix
           assert energy_matrix(["A"], ["T"], backend="cpu").item() == 0
-          try:
-              energy_matrix(["A"], ["T"], backend="cuda")
-          except RuntimeError as error:
-              assert "CUDA" in str(error), error
-          else:
-              raise AssertionError("CUDA call unexpectedly succeeded without a visible device")
+          for call in (lambda: energy_matrix(["A"], ["T"], backend="cuda"),
+                       lambda: approximate_energy_matrix(["A"], temperature=65.0)):
+              try:
+                  call()
+              except RuntimeError as error:
+                  assert "CUDA" in str(error), error
+              else:
+                  raise AssertionError("CUDA call unexpectedly succeeded without a visible device")
           PY
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:

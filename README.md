@@ -2,7 +2,7 @@
 
 oligomatrix computes pairwise minimum free energy (MFE) matrices for DNA and RNA oligonucleotides. The Rust implementation runs on the CPU, on NVIDIA GPUs with CUDA, or on Apple Silicon with Metal. The Python API returns a NumPy array.
 
-Each entry gives the MFE in kcal/mol for one row strand and one column strand. It reproduces ViennaRNA 2.8.0’s `mfe_dimer()` for two linear strands written with A, C, G and T and with `min_loop_size=0`. The calculation considers both a bound structure and two independently folded strands. Use `model="mathews2004"` for DNA. The default is the Turner 2004 RNA model.
+Each entry gives an energy in kcal/mol for one row strand and one column strand. The default, exact calculation reproduces ViennaRNA 2.8.0’s `mfe_dimer()` for two linear strands written with A, C, G and T and with `min_loop_size=0`. The calculation considers both a bound structure and two independently folded strands. Use `model="mathews2004"` for DNA. The default is the Turner 2004 RNA model.
 
 ## Install from PyPI
 
@@ -61,6 +61,22 @@ You can also pass `backend="cuda"` to `EnergyCalculator`. Each CUDA block folds 
 
 CUDA supports a combined length of up to 128 nucleotides per pair. Use `backend="cpu"` for longer pairs. The Windows and Linux wheels include the compiled PTX kernel. CUDA requires an NVIDIA GPU with compute capability 7.5 or later and a driver that supports CUDA 12.9 or later. The library selects the first visible device. If CUDA initialization or execution fails, the Python call raises an exception.
 
+### Approximate DNA matrices on CUDA
+
+`ApproximateEnergyCalculator` computes a square matrix for an ordered panel of DNA strands. Each entry `[i, j]` is the approximate dimer MFE for that ordered pair, including self-pairs on the diagonal. It accepts strands of 1–60 bases at 37, 60 or 65 °C and uses the Mathews 2004 DNA parameters. Reuse the calculator to process multiple panels at the same temperature.
+
+```python
+from oligomatrix import ApproximateEnergyCalculator
+
+calc = ApproximateEnergyCalculator(temperature=65.0)
+oligos = ["GATACG", "TCGATG", "GCTAGATC"]
+matrix = calc.matrix(oligos)  # shape (3, 3), numpy.float32, kcal/mol
+```
+
+For a single panel, use `approximate_energy_matrix(oligos, temperature=65.0)`. In Rust use `ApproximateMatrixCalculator::new(65.0)?.matrix(&oligos)?`. The approximation computes reusable single-strand folding profiles, then evaluates both directions of every pair. It permits up to six unpaired bases in total between successive contacts and up to two disjoint, unbranched structures per free end. The limits reduce the search space and can raise the predicted energy.
+
+Across 10,000 panels at the three supported temperatures, all four million float32 energies from the native CUDA implementation matched the corresponding research results bit for bit. On the 3,334 panels tested at 65 °C, the mean absolute error against the exact calculation was 0.117 kcal/mol and the 99th percentile of absolute error was 1.83 kcal/mol. To verify an installation against fixed reference outputs at all three temperatures, run `python scripts/check_approximate.py` on an NVIDIA GPU.
+
 ### CUDA benchmark against ViennaRNA
 
 This benchmark used a 128 × 193 matrix with 24,704 distinct ordered pairs and strands of 16–36 nucleotides. The table shows median times over five runs with the Mathews 2004 DNA model at 37 °C. Each run started with an empty pair cache and ended when Python received the NumPy array.
@@ -75,7 +91,7 @@ The first CUDA call in the process took 0.348 s. After initialization, CUDA was 
 
 To repeat the comparison on an NVIDIA GPU, run `python scripts/check_cuda.py --benchmark --repeats 3`. The script reports the first CUDA call separately. Use `--repeats 5` to match the sample count in the table.
 
-After changing the CUDA kernel or its shared headers, rebuild the PTX with `python scripts/build_cuda.py` and commit the updated `src/cuda/fold.ptx` alongside the source changes. The build requires `cuda-bindings>=12.9,<13`, `nvidia-cuda-nvrtc-cu12==12.9.86` and an NVRTC library visible to the system loader. Run `python scripts/build_cuda.py --check` to verify that the source and build options match the recorded checksum.
+After changing a CUDA kernel or its shared headers, run `python scripts/build_cuda.py` and commit the updated PTX files in `src/cuda/` alongside the sources. The build requires `cuda-bindings>=12.9,<13`, `nvidia-cuda-nvrtc-cu12==12.9.86` and an NVRTC library visible to the system loader. Run `python scripts/build_cuda.py --check` to verify that the sources and build options match the recorded checksums.
 
 ## Apple Silicon GPU acceleration with Metal
 
